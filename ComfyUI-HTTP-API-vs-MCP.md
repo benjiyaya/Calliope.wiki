@@ -1,6 +1,6 @@
 # ComfyUI in Calliope: HTTP API vs MCP
 
-This page is the design record for how Calliope talks to ComfyUI. Workflow authoring (role tags, prompt profiles, HTTP-only) is also in the [README](https://github.com/benjiyaya/Calliope/blob/main/README.md#comfyui-workflows).
+This page is the design record for how Calliope talks to ComfyUI. It is the source for the [GitHub wiki](https://github.com/benjiyaya/Calliope/wiki/ComfyUI-HTTP-API-vs-MCP).
 
 **Status:** current as of **v1.2.0**. Every product generate uses the HTTP job queue. The Comfy MCP bridge (`comfy_mcp` plugin) is **shipped but not loaded** — the agent must not see `comfy_run_workflow` / `comfy_run_template` / `comfy_search_templates` / other MCP `comfy_*` tools. The only `comfy_*` tool in the live harness is **`comfy_server_info`**, a native HTTP health check (`ComfyUIClient.health()`), not an MCP call.
 
