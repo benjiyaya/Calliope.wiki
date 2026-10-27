@@ -1,10 +1,10 @@
 # Why multiple video workflows for different reference counts
 
+This page is the source for the [GitHub wiki](https://github.com/benjiyaya/Calliope/wiki/Why-multiple-video-workflows-for-reference-counts).
+
 ComfyUI graphs are **fixed**. A `LoadImage` node is always there. There is no CLI-style “1 to 9 images, optional.” Empty is still a connected input: Comfy either uses the image baked into the API JSON or the node fails.
 
 That is why Calliope ships **one imported workflow per reference count** (2-ref, 4-ref, 5-ref, …) instead of one universal video graph.
-
-See also [ComfyUI HTTP API vs MCP](ComfyUI-HTTP-API-vs-MCP) and the [README workflow section](https://github.com/benjiyaya/Calliope/blob/main/README.md#comfyui-workflows).
 
 ## What Calliope can fill
 

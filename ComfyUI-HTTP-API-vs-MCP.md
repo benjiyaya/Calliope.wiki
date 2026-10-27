@@ -2,11 +2,13 @@
 
 This page is the design record for how Calliope talks to ComfyUI. It is the source for the [GitHub wiki](https://github.com/benjiyaya/Calliope/wiki/ComfyUI-HTTP-API-vs-MCP).
 
-**Status:** current as of **v1.2.0**. Every product generate uses the HTTP job queue. The Comfy MCP bridge (`comfy_mcp` plugin) is **shipped but not loaded** — the agent must not see `comfy_run_workflow` / `comfy_run_template` / `comfy_search_templates` / other MCP `comfy_*` tools. The only `comfy_*` tool in the live harness is **`comfy_server_info`**, a native HTTP health check (`ComfyUIClient.health()`), not an MCP call.
+**Status:** current as of the Comfy SDK transport. Every product generate still uses the Calliope job queue. Submit goes through `comfy-sdk` to `comfy-api-proxy` (default port 8189), which fronts ComfyUI on port 8188. Setup, cancel, and the optional Router models are in [Comfy SDK and Router](Comfy-SDK-and-Router).
+
+The Comfy MCP bridge (`comfy_mcp` plugin) is **shipped but not loaded** — the agent must not see `comfy_run_workflow` / `comfy_run_template` / `comfy_search_templates` / other MCP `comfy_*` tools. The only `comfy_*` tool in the live harness is **`comfy_server_info`**, a native HTTP health check (`ComfyUIClient.health()`), not an MCP call. `comfy-mcp` is not `comfy-sdk`.
 
 ## What Calliope owns
 
-Calliope is a local story → assets → video studio. ComfyUI is the render engine. Calliope never reads or writes Comfy’s `input/` or `output/` folders. Settings only need **ComfyUI Base URL** (and Dry-run). Folder paths stay on the ComfyUI side.
+Calliope is a local story → assets → video studio. ComfyUI is the render engine. Calliope never reads or writes Comfy’s `input/` or `output/` folders. Settings need **Base URL** (ComfyUI, port 8188), **Comfy API URL** (the proxy, port 8189), and Dry-run. A Comfy API key is only for the optional Router path. Folder paths stay on the ComfyUI side.
 
 Imported workflows live in Calliope’s SQLite `workflows` table (API-format JSON, role tags, prompt profile, enabled flag). Jobs live in Calliope’s queue. Generated files land under Calliope `assets_dir`.
 
@@ -19,7 +21,7 @@ Calliope has two Comfy surfaces. They are not interchangeable. **Only the HTTP q
 | | Calliope HTTP queue (canonical, live) | Comfy MCP (`comfy_*` tools, not loaded) |
 |---|---|---|
 | Identity | SQLite `workflow_id` (Settings → Workflows) | Filesystem `workflow_path` (or MCP templates) |
-| Client | `ComfyUIClient` in `calliope-backend/src/calliope/comfyui/client.py` | `comfy-mcp` stdio subprocess (`COMFYUI_URL` = the same base URL) |
+| Client | `AsyncComfy` via `comfyui/sdk_runtime.py`, through `comfy-api-proxy`. Classic `ComfyUIClient` remains for latent upload and `/interrupt`. | `comfy-mcp` stdio subprocess (`COMFYUI_URL` = the ComfyUI base URL) |
 | How a run starts | Insert a `jobs` row → worker | MCP `run_workflow` / `generate_image` / templates |
 | Job list | Project Queue, Playground Queue, SSE `job.created`, artifact cards | MCP’s own job object |
 | Pause / retry / poll timeout | Settings → Queue (`queue_poll_timeout_sec`, default 1800s, `0` = forever). Agent `wait_for_jobs` uses the same default. | MCP’s wait/watch |
@@ -36,11 +38,9 @@ flowchart TB
     W[queue worker]
     Lib[workflows table]
   end
-  subgraph http [ComfyUI HTTP]
-    Up["POST /upload/image"]
-    Prompt["POST /prompt"]
-    Hist["GET /history/{id}"]
-    View["GET /view"]
+  subgraph sdk [Comfy SDK]
+    Proxy["comfy-api-proxy :8189"]
+    Comfy["ComfyUI :8188"]
   end
   subgraph mcp [Comfy MCP — shipped, not loaded]
     Unused[comfy_mcp plugin]
@@ -50,9 +50,9 @@ flowchart TB
   UI --> Q
   Lib --> W
   Q --> W
-  W --> Up --> Prompt --> Hist --> View
+  W --> Proxy --> Comfy
   Unused -.-> Stdio
-  Stdio -.-> Prompt
+  Stdio -.-> Comfy
 ```
 
 The solid path is the product. The dotted path exists in source only — do not re-enable it for `@workflow` generates.
@@ -65,15 +65,18 @@ Every product generate (Assets, per-scene Video, Playground, Agent `run_workflow
 2. **Enqueue.** `queue_manager.enqueue(project_id, kind, workflow_id, payload={input_values, source})`. `source` is `"playground"` or `"agent"` etc. The job is visible in Queue immediately.
 3. **Worker** (`calliope-backend/src/calliope/queue/worker.py`):
    - Load `workflow_json` for `workflow_id`
-   - `patch_workflow(workflow, input_values)`
-   - `prepare_media_inputs`: if a LoadImage / LoadAudio / LoadVideo input looks like a local path, `POST {base}/upload/image` (Comfy uses the `image` form field for audio and video too)
-   - `POST {base}/prompt` with `{ prompt: patched_json, client_id }`
-   - Poll `GET {base}/history/{prompt_id}` until done, failed, or `queue_poll_timeout_sec`
-   - Download via `GET {base}/view` → save under `assets_dir/{project_id}/{kind}/`
-   - Attach outputs to the character / location / scene when the payload says so
-4. **Dry-run** (Settings, default **off**) skips Comfy and writes a placeholder PNG/MP4. Unreachable Comfy **fails the job** — it does not silently fake images.
+   - `patch_workflow(workflow, input_values)`, then strict mode and the H3 chain plan
+   - Latent continue-from-previous still uploads through `ComfyUIClient` to port 8188. The returned bare filename stays in the graph; the proxy forwards it
+   - Local image, video, and audio paths become SDK assets and are `set_input` on the patched graph
+   - `AsyncComfy.submit` to **Comfy API URL** (the proxy). The proxy posts `/prompt` to ComfyUI
+   - Wait until the SDK job is terminal, or until `queue_poll_timeout_sec` (`0` waits until done)
+   - Download SDK outputs into `assets_dir/{project_id}/{kind}/`
+   - Attach outputs to the character / location / item / scene / clip when the payload says so
+4. **Dry-run** (Settings, default **off**) returns before any SDK client is built and writes a placeholder PNG/MP4. An unreachable proxy **fails the job** — it does not silently fake images.
 
-Worker uploads **image, audio, and video** files to Comfy. H3 Motion Context clip indexes are filled from the timeline (`(Input:clipindex)` primitives); the worker only rewrites the per-project latent folder (`calliope/p{id}/`). First/Next motion pairs and per-scene **Chain from prev clip** still go through this same queue.
+Step-by-step setup is [Comfy SDK and Router](Comfy-SDK-and-Router).
+
+The SDK turns **image, audio, and video** file paths into assets; the proxy uploads them to Comfy. H3 Motion Context clip indexes are filled from the timeline (`(Input:clipindex)` primitives); the worker only rewrites the per-project latent folder (`calliope/p{id}/`). First/Next motion pairs and latent continue-from-previous still go through this same queue, with the latent file uploaded on port 8188 before the SDK submit.
 
 ### Who enqueues
 
@@ -150,7 +153,8 @@ If a later version wants MCP for tagged workflows, the missing piece is an expli
 
 | Piece | Where |
 |---|---|
-| HTTP client + health | `calliope-backend/src/calliope/comfyui/client.py` (`comfy_server_info`) |
+| SDK submit + proxy health | `calliope-backend/src/calliope/comfyui/sdk_runtime.py` |
+| Classic client (latent upload, interrupt, `comfy_server_info`) | `calliope-backend/src/calliope/comfyui/client.py` |
 | Role tags / smart fill | `calliope-backend/src/calliope/comfyui/roles.py`, `smart_fill.py`, `parser.py` |
 | Patch + worker | `calliope-backend/src/calliope/comfyui/patcher.py`, `queue/worker.py` |
 | Playground generate / uploads / scratch project | `calliope-backend/src/calliope/routers/playground.py` |
